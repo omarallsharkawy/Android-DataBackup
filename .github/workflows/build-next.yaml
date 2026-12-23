@@ -1,0 +1,188 @@
+name: Build Next
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type (debug is signed with debug keystore and ready to install)'
+        required: true
+        type: choice
+        default: 'debug'
+        options:
+          - debug
+          - release
+      package_zygisk_guard:
+        description: 'Also package Zygisk Guard module zip'
+        required: true
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish artifacts to a GitHub Release'
+        required: true
+        type: boolean
+        default: true
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release'
+        required: true
+        type: boolean
+        default: true
+      tag_name:
+        description: 'Optional release tag (defaults to v<versionName>-next-<build_type>-<short_sha>)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: "Build source-next (${{ inputs.build_type }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize source-next native submodules
+        run: |
+          git submodule update --init --depth 1 \
+            source-next/native/src/main/jni/external/tar/tar \
+            source-next/native/src/main/jni/external/zstd/zstd-jni \
+            source-next/native/src/main/jni/external/rustic/rustic_core \
+            source-next/native/src/main/jni/external/xdl/xdl \
+            source-next/native/src/main/jni/external/termux-packages/termux-packages
+
+      - name: Read SDK and version metadata from libs.versions.toml
+        id: meta
+        run: |
+          TOML="source-next/gradle/libs.versions.toml"
+          get_ver() {
+            grep -E "^$1[[:space:]]*=" "$TOML" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/'
+          }
+          echo "compile_sdk=$(get_ver compileSdk)" >> "$GITHUB_OUTPUT"
+          echo "ndk_version=$(get_ver ndkVersion)" >> "$GITHUB_OUTPUT"
+          echo "cmake_version=$(get_ver cmakeVersion)" >> "$GITHUB_OUTPUT"
+          echo "version_name=$(get_ver versionName)" >> "$GITHUB_OUTPUT"
+          echo "version_code=$(get_ver versionCode)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Rust toolchain and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Cache Cargo registry and git index
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('source-next/native/src/main/jni/rustic/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Android SDK, NDK, and CMake packages
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          COMPILE_SDK="${{ steps.meta.outputs.compile_sdk }}"
+          SDK_LIST=$("$SDKMANAGER" --list)
+          PLATFORM_PKG="platforms;android-${COMPILE_SDK}"
+          if ! grep -qE "^[[:space:]]*${PLATFORM_PKG}[[:space:]]*\|" <<< "$SDK_LIST"; then
+            PLATFORM_PKG="platforms;android-${COMPILE_SDK}.0"
+          fi
+          "$SDKMANAGER" \
+            "$PLATFORM_PKG" \
+            "build-tools;${COMPILE_SDK}.0.0" \
+            "cmake;${{ steps.meta.outputs.cmake_version }}" \
+            "ndk;${{ steps.meta.outputs.ndk_version }}"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build source-next APK
+        working-directory: source-next
+        run: |
+          chmod +x gradlew
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            ./gradlew :app:assembleRelease --console=plain
+          else
+            ./gradlew :app:assembleDebug --console=plain
+          fi
+          if [ "${{ inputs.package_zygisk_guard }}" = "true" ]; then
+            ./gradlew :app:packageZygiskGuard --console=plain
+          fi
+
+      - name: Collect output artifacts
+        id: collect
+        run: |
+          mkdir -p release-assets
+          VERSION_NAME="${{ steps.meta.outputs.version_name }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          BUILD_TYPE="${{ inputs.build_type }}"
+
+          APK_SRC=$(find "source-next/app/build/outputs/apk/${BUILD_TYPE}" -maxdepth 1 -name '*.apk' | head -n1)
+          if [ -z "$APK_SRC" ]; then
+            echo "No APK found in source-next/app/build/outputs/apk/${BUILD_TYPE}" >&2
+            exit 1
+          fi
+          APK_NAME="DataBackup-Next-v${VERSION_NAME}-${BUILD_TYPE}-${SHORT_SHA}.apk"
+          cp "$APK_SRC" "release-assets/${APK_NAME}"
+
+          if [ "${{ inputs.package_zygisk_guard }}" = "true" ]; then
+            cp source-next/zygisk-guard/build/databackup-zygisk-guard-*.zip release-assets/
+          fi
+
+          ls -lh release-assets/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-next-${{ inputs.build_type }}-${{ steps.meta.outputs.short_sha }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME="${{ steps.meta.outputs.version_name }}"
+          VERSION_CODE="${{ steps.meta.outputs.version_code }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          BUILD_TYPE="${{ inputs.build_type }}"
+          TAG="${{ inputs.tag_name }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${VERSION_NAME}-next-${BUILD_TYPE}-${SHORT_SHA}"
+          fi
+          TITLE="DataBackup Next v${VERSION_NAME} (${BUILD_TYPE} - ${SHORT_SHA})"
+          NOTES=$(cat <<EOF
+          Automated build of \`source-next\` from commit \`${SHORT_SHA}\` (\`${GITHUB_REF_NAME}\`).
+          - Version: \`${VERSION_NAME}\` (\`${VERSION_CODE}\`)
+          - Build type: \`${BUILD_TYPE}\`
+          - ABIs: \`arm64-v8a\`, \`armeabi-v7a\`, \`x86\`, \`x86_64\`
+          EOF
+          )
+
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              $PRERELEASE_FLAG
+          fi
